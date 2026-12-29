@@ -88,6 +88,10 @@ const log = (...a) => console.log(new Date().toISOString(), ...a);
 
 const MAX_CELL = 32000;
 const REST_PAGE = 1000; // rows per REST API page
+const MIN_PAGE = 50; // smallest page asked for after a timeout
+const READ_ATTEMPTS = 4; // full reads of one table before giving up
+// Column types a page order cannot be built from (Postgres has no "<" for them).
+const UNSORTABLE = /^(json|xml|point|line|lseg|box|path|polygon|circle|tsvector)/;
 
 function dateStamp() {
   return new Date().toISOString().slice(0, 10);
@@ -103,6 +107,10 @@ function restHeaders() {
   };
 }
 
+/**
+ * Every table with the columns that give its pages one fixed order: the primary
+ * key, or every sortable column on a table that has none.
+ */
 async function getPublicTables() {
   // PostgREST exposes table names in its OpenAPI spec at /rest/v1/
   const res = await fetch(`${SUPABASE_URL}/rest/v1/`, { headers: restHeaders() });
@@ -111,12 +119,18 @@ async function getPublicTables() {
   const tables = Object.keys(spec.paths || {})
     .map((p) => p.replace(/^\//, ""))
     .filter((t) => t && !t.includes("/") && !t.includes("{"))
-    .sort();
+    .sort()
+    .map((name) => {
+      const properties = spec.definitions?.[name]?.properties ?? {};
+      const pk = Object.keys(properties).filter((c) => properties[c].description?.includes("<pk/>"));
+      const sortable = Object.keys(properties).filter((c) => !UNSORTABLE.test(properties[c].format ?? ""));
+      return { name, pk, order: pk.length ? pk : sortable };
+    });
   const columnTypes = new Map(
-    tables.map((t) => [
-      t,
+    tables.map(({ name }) => [
+      name,
       Object.fromEntries(
-        Object.entries(spec.definitions?.[t]?.properties ?? {}).map(([c, p]) => [
+        Object.entries(spec.definitions?.[name]?.properties ?? {}).map(([c, p]) => [
           c,
           p.format ?? "",
         ]),
@@ -126,23 +140,67 @@ async function getPublicTables() {
   return { tables, columnTypes };
 }
 
-async function fetchAllRows(tableName) {
-  const rows = [];
-  let offset = 0;
-  for (;;) {
-    const url = new URL(`${SUPABASE_URL}/rest/v1/${encodeURIComponent(tableName)}`);
-    url.searchParams.set("select", "*");
-    url.searchParams.set("offset", String(offset));
-    url.searchParams.set("limit", String(REST_PAGE));
-    const res = await fetch(url, { headers: restHeaders() });
-    if (!res.ok) throw new Error(`Fetch ${tableName} failed: ${res.status} ${await res.text()}`);
-    const batch = await res.json();
-    if (!Array.isArray(batch) || batch.length === 0) break;
-    rows.push(...batch);
-    if (batch.length < REST_PAGE) break;
-    offset += REST_PAGE;
+/**
+ * All rows of one table, each exactly once.
+ *
+ * WHY THE ORDER. Without ORDER BY, Postgres may return the rows of every page
+ * in a different order, so on a table of more than 1,000 rows one row could
+ * land on two pages and another on none, while the job itself stayed green.
+ *
+ * A TABLE WITH ONE KEY COLUMN (nearly all of them) is read by key: each page
+ * asks for the rows after the last one read. A row written or deleted meanwhile
+ * cannot move the others, so a busy table never needs a second read.
+ *
+ * ANY OTHER TABLE is read by position, where such a row does shift the ones
+ * after it. So its result must match the server's own count, with no key
+ * repeated; otherwise the table is read again, and one that never settles fails
+ * the run. A backup that says it is complete must be complete.
+ *
+ * A page of heavy rows can hit the API's statement timeout (57014): it is asked
+ * for again at half the size, and the table goes on at that size.
+ */
+async function fetchAllRows({ name, pk, order }) {
+  const byKey = pk.length === 1 ? pk[0] : null;
+  let limit = REST_PAGE;
+  for (let attempt = 1; attempt <= READ_ATTEMPTS; attempt++) {
+    const rows = [];
+    let total = Infinity; // unknown until the first page arrives
+    while (rows.length < total) {
+      const url = new URL(`${SUPABASE_URL}/rest/v1/${encodeURIComponent(name)}`);
+      url.searchParams.set("select", "*");
+      if (order.length) url.searchParams.set("order", order.map((c) => `"${c}".asc`).join(","));
+      if (!byKey) url.searchParams.set("offset", String(rows.length));
+      else if (rows.length) url.searchParams.set(`"${byKey}"`, `gt.${rows[rows.length - 1][byKey]}`);
+      url.searchParams.set("limit", String(limit));
+      const res = await fetch(url, { headers: { ...restHeaders(), Prefer: "count=exact" } });
+      if (!res.ok) {
+        const body = await res.text();
+        // Rows were deleted while we read, and the offset is now past the end.
+        if (res.status === 416) break;
+        if (limit > MIN_PAGE && body.includes('"57014"')) {
+          limit = Math.max(MIN_PAGE, Math.floor(limit / 2));
+          log(`  ${name}: timed out at row ${rows.length}, continuing with ${limit} rows per page`);
+          continue;
+        }
+        throw new Error(`Fetch ${name} failed: ${res.status} ${body}`);
+      }
+      const counted = Number(res.headers.get("content-range")?.split("/")[1]);
+      if (!Number.isInteger(counted)) throw new Error(`Fetch ${name} failed: the server did not report a row count`);
+      // By key, the count is of the rows still ahead, this page included.
+      total = byKey ? rows.length + counted : counted;
+      const batch = await res.json();
+      if (!Array.isArray(batch) || batch.length === 0) break;
+      for (const row of batch) rows.push(row);
+    }
+    // Without a primary key two equal rows are legitimate, so there only the
+    // count can be checked.
+    const distinct = pk.length
+      ? new Set(rows.map((row) => JSON.stringify(pk.map((c) => row[c])))).size
+      : rows.length;
+    if (rows.length === total && distinct === total) return rows;
+    log(`  ${name}: read ${rows.length} rows (${distinct} different) of ${total}, attempt ${attempt} of ${READ_ATTEMPTS}`);
   }
-  return rows;
+  throw new Error(`${name}: no complete copy after ${READ_ATTEMPTS} attempts`);
 }
 
 // ---- Excel: one sheet per public table -------------------------------------
@@ -178,8 +236,9 @@ async function buildExcel(tables, outPath) {
   const wb = new ExcelJS.stream.xlsx.WorkbookWriter({ filename: outPath });
   const usedNames = new Set();
 
-  for (const tableName of tables) {
-    const rows = await fetchAllRows(tableName);
+  for (const table of tables) {
+    const tableName = table.name;
+    const rows = await fetchAllRows(table);
     const ws = wb.addWorksheet(sanitizeSheetName(tableName, usedNames));
 
     if (rows.length === 0) {
@@ -250,9 +309,10 @@ async function buildSqlDump(tables, columnTypes, outPath) {
   lines.push("SET session_replication_role = replica;");
   lines.push("");
 
-  for (const tableName of tables) {
+  for (const table of tables) {
+    const tableName = table.name;
     log(`  dumping ${tableName}…`);
-    const rows = await fetchAllRows(tableName);
+    const rows = await fetchAllRows(table);
     if (rows.length === 0) {
       lines.push(`-- ${tableName}: empty`);
       lines.push("");
@@ -427,7 +487,7 @@ async function main() {
 
   log(`Fetching table list from ${SUPABASE_URL}…`);
   const { tables, columnTypes } = await getPublicTables();
-  log(`Found ${tables.length} tables: ${tables.join(", ")}`);
+  log(`Found ${tables.length} tables: ${tables.map((t) => t.name).join(", ")}`);
 
   log("Building Excel…");
   await buildExcel(tables, xlsxPath);
